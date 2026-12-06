@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -16,22 +17,41 @@
 #include <QRegularExpression>
 #include <QRandomGenerator>
 #include <QRegion>
+#include <QScreen>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QThread>
 #include <QUrl>
 #include <QtConcurrent>
 
+#ifdef HAVE_LIBHEIF
+#include <libheif/heif.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace {
 
 const QSet<QString> kVideoExts = {
-    QStringLiteral("mp4"), QStringLiteral("mkv"), QStringLiteral("webm"), QStringLiteral("mov")
+    QStringLiteral("mp4"), QStringLiteral("mkv"), QStringLiteral("webm"), QStringLiteral("mov"),
+    QStringLiteral("avi"), QStringLiteral("m4v"), QStringLiteral("flv"), QStringLiteral("ts"),
+    QStringLiteral("ogv"), QStringLiteral("wmv")
 };
 const QSet<QString> kImageExts = {
-    QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("webp")
+    QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("webp"),
+    QStringLiteral("gif"), QStringLiteral("bmp"), QStringLiteral("tga"), QStringLiteral("avif"),
+    QStringLiteral("jxl"), QStringLiteral("jfif"), QStringLiteral("tif"), QStringLiteral("tiff"),
+    QStringLiteral("svg"), QStringLiteral("heic"), QStringLiteral("heif")
+};
+// Formats most wallpaper daemons cannot load directly. When applying one of
+// these we hand the backend a cached JPEG rendering instead.
+const QSet<QString> kConvertForApplyExts = {
+    QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("avif"), QStringLiteral("jxl"),
+    QStringLiteral("jfif"), QStringLiteral("tga"), QStringLiteral("tif"), QStringLiteral("tiff"),
+    QStringLiteral("svg")
 };
 
 QString configDirPath() {
@@ -75,6 +95,184 @@ QString titleCase(const QString &raw) {
         }
     }
     return words.join(QLatin1Char(' '));
+}
+
+#ifdef HAVE_LIBHEIF
+bool isHeifPath(const QString &path) {
+    const QString ext = QFileInfo(path).suffix().toLower();
+    return ext == QStringLiteral("heic") || ext == QStringLiteral("heif");
+}
+#endif
+
+bool isSvgPath(const QString &path) {
+    return QFileInfo(path).suffix().compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0;
+}
+
+bool needsBackendConversion(const QString &path) {
+    return kConvertForApplyExts.contains(QFileInfo(path).suffix().toLower());
+}
+
+QSize wallpaperRenderTarget() {
+    if (const QScreen *screen = QGuiApplication::primaryScreen()) {
+        const QSize s = screen->size();
+        if (s.isValid() && s.width() > 0)
+            return s;
+    }
+    return QSize(3840, 2160);
+}
+
+#ifdef HAVE_LIBHEIF
+QImage decodeHeifWithLibheif(const QString &src) {
+    const QByteArray path = QFile::encodeName(src);
+    heif_context *ctx = heif_context_alloc();
+    if (!ctx)
+        return {};
+
+    QImage out;
+    heif_image_handle *handle = nullptr;
+    heif_image *image = nullptr;
+
+    do {
+        heif_error err = heif_context_read_from_file(ctx, path.constData(), nullptr);
+        if (err.code != heif_error_Ok)
+            break;
+        err = heif_context_get_primary_image_handle(ctx, &handle);
+        if (err.code != heif_error_Ok)
+            break;
+        err = heif_decode_image(handle, &image, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, nullptr);
+        if (err.code != heif_error_Ok)
+            break;
+
+        const int w = heif_image_get_width(image, heif_channel_interleaved);
+        const int h = heif_image_get_height(image, heif_channel_interleaved);
+        int stride = 0;
+        const uint8_t *data = heif_image_get_plane_readonly(image, heif_channel_interleaved, &stride);
+        if (!data || w <= 0 || h <= 0 || stride < w * 4)
+            break;
+
+        out = QImage(w, h, QImage::Format_RGBA8888);
+        for (int y = 0; y < h; ++y) {
+            std::memcpy(out.scanLine(y), data + static_cast<size_t>(y) * stride, static_cast<size_t>(w) * 4);
+        }
+        out.setDevicePixelRatio(1.0);
+    } while (false);
+
+    if (image)
+        heif_image_release(image);
+    if (handle)
+        heif_image_handle_release(handle);
+    heif_context_free(ctx);
+    return out;
+}
+#endif
+
+QImage decodeWithExternalTool(const QString &src) {
+    const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    if (!ffmpeg.isEmpty()) {
+        QTemporaryDir dir;
+        if (dir.isValid()) {
+            const QString out = dir.path() + QStringLiteral("/decoded.png");
+            const QStringList args = {
+                QStringLiteral("-y"), QStringLiteral("-i"), src,
+                QStringLiteral("-frames:v"), QStringLiteral("1"),
+                QStringLiteral("-loglevel"), QStringLiteral("error"),
+                out
+            };
+            if (QProcess::execute(ffmpeg, args) == 0) {
+                QImage img(out);
+                if (!img.isNull())
+                    return img;
+            }
+        }
+    }
+
+    const QString heifConvert = QStandardPaths::findExecutable(QStringLiteral("heif-convert"));
+    if (!heifConvert.isEmpty()) {
+        QTemporaryDir dir;
+        if (dir.isValid()) {
+            const QString out = dir.path() + QStringLiteral("/decoded.png");
+            const QStringList args = {src, out};
+            if (QProcess::execute(heifConvert, args) == 0) {
+                QImage img(out);
+                if (!img.isNull())
+                    return img;
+            }
+        }
+    }
+
+    for (const QString &tool : {QStringLiteral("magick"), QStringLiteral("convert")}) {
+        const QString exe = QStandardPaths::findExecutable(tool);
+        if (exe.isEmpty())
+            continue;
+        QTemporaryDir dir;
+        if (!dir.isValid())
+            continue;
+        const QString out = dir.path() + QStringLiteral("/decoded.png");
+        const QStringList args = {src, out};
+        if (QProcess::execute(exe, args) == 0) {
+            QImage img(out);
+            if (!img.isNull())
+                return img;
+        }
+    }
+
+    return {};
+}
+
+// Decode through Qt first (honouring EXIF/HEIF orientation), then fall back to
+// libheif and finally to common command-line decoders so HEIC works even when
+// the Qt HEIF image plugin is not installed.
+QImage loadImageSmart(const QString &src, const QSize &renderTarget = {}) {
+    QImageReader reader(src);
+    reader.setAutoTransform(true);
+    if (renderTarget.isValid() && isSvgPath(src)) {
+        const QSize intrinsic = reader.size();
+        if (intrinsic.isValid() && intrinsic.width() > 0) {
+            reader.setScaledSize(intrinsic.scaled(renderTarget, Qt::KeepAspectRatioByExpanding));
+        }
+    }
+    if (reader.canRead()) {
+        const QImage img = reader.read();
+        if (!img.isNull())
+            return img;
+    }
+
+#ifdef HAVE_LIBHEIF
+    if (isHeifPath(src)) {
+        const QImage img = decodeHeifWithLibheif(src);
+        if (!img.isNull())
+            return img;
+    }
+#endif
+
+    return decodeWithExternalTool(src);
+}
+
+// Wallpaper backends (awww/swww/swaybg/...) generally cannot read HEIC/HEIF,
+// AVIF, JPEG XL, TIFF, TGA, SVG or JFIF. Generate and cache a JPEG copy so
+// applying those wallpapers still works.
+QString cachedDecodableImage(const QString &src, qint64 mtime) {
+    if (!needsBackendConversion(src))
+        return src;
+
+    const QString key = src + QLatin1Char('\n') + QString::number(mtime);
+    const QByteArray sha = QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Sha1).toHex().left(16);
+    const QString dir = cacheDirPath() + QStringLiteral("/converted");
+    const QString dest = dir + QLatin1Char('/') + QString::fromLatin1(sha) + QStringLiteral(".jpg");
+
+    if (QFileInfo(dest).size() > 0)
+        return dest;
+
+    const QImage img = loadImageSmart(src, wallpaperRenderTarget());
+    if (img.isNull())
+        return src;
+
+    QDir().mkpath(dir);
+    const QString tmp = dest + QStringLiteral(".tmp");
+    if (img.save(tmp, "JPEG", 95) && QFile::rename(tmp, dest))
+        return dest;
+    QFile::remove(tmp);
+    return src;
 }
 
 } // namespace
@@ -357,7 +555,7 @@ bool WallpaperController::generateThumbnail(const QString &src, const QString &d
         return run(QStringLiteral("1.5")) || run(QStringLiteral("0"));
     }
 
-    QImage img(src);
+    QImage img = loadImageSmart(src, QSize(960, 480));
     if (img.isNull())
         return false;
     img = img.scaled(960, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -759,13 +957,15 @@ QString WallpaperController::iconGlyph(const QString &name) const {
 }
 
 void WallpaperController::applyWallpaper(const WallpaperItem &item) const {
-    const QByteArray p = item.path.toUtf8();
+    const QString applyPath = cachedDecodableImage(item.path, item.mtime);
+    const QByteArray p = QFile::encodeName(applyPath);
+    const QString applyUri = QUrl::fromLocalFile(applyPath).toString();
     const gboolean isVideo = item.isVideo ? TRUE : FALSE;
 
     QString cmd = m_cfg.applyCommand.trimmed();
     if (!cmd.isEmpty()) {
-        cmd.replace(QStringLiteral("{path}"), item.path);
-        cmd.replace(QStringLiteral("{uri}"), item.uri);
+        cmd.replace(QStringLiteral("{path}"), applyPath);
+        cmd.replace(QStringLiteral("{uri}"), applyUri);
         QProcess::startDetached(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), cmd});
         if (m_syncColors) {
             UmbPalette pal;

@@ -26,6 +26,7 @@ find_package(Qt6 REQUIRED COMPONENTS
 find_package(LayerShellQt QUIET)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(THEME_DEPS REQUIRED gdk-pixbuf-2.0 gio-2.0 glib-2.0)
+pkg_check_modules(HEIF QUIET libheif)
 
 qt_standard_project_setup(REQUIRES 6.5)
 qt_policy(SET QTP0004 NEW)
@@ -76,6 +77,16 @@ target_link_libraries(umbriel-wallpicker PRIVATE
 if(LayerShellQt_FOUND)
     target_compile_definitions(umbriel-wallpicker PRIVATE HAVE_LAYERSHELLQT)
     target_link_libraries(umbriel-wallpicker PRIVATE LayerShellQt::Interface)
+endif()
+
+if(HEIF_FOUND)
+    message(STATUS "libheif found: built-in HEIC/HEIF decoding enabled")
+    target_compile_definitions(umbriel-wallpicker PRIVATE HAVE_LIBHEIF)
+    target_include_directories(umbriel-wallpicker PRIVATE ${HEIF_INCLUDE_DIRS})
+    target_link_directories(umbriel-wallpicker PRIVATE ${HEIF_LIBRARY_DIRS})
+    target_link_libraries(umbriel-wallpicker PRIVATE ${HEIF_LIBRARIES})
+else()
+    message(STATUS "libheif not found: HEIC/HEIF decoding relies on Qt image plugins or external tools")
 endif()
 
 install(TARGETS umbriel-wallpicker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
