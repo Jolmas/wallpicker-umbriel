@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Umbriel Wallpicker
+Comment=Wallpaper picker overlay for Umbriel/Wayland
+Exec=umbriel-wallpicker
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Type=Application
+Categories=Settings;DesktopSettings;Utility;
+Keywords=wallpaper;umbriel;wayland;quickshell;
+StartupNotify=false
