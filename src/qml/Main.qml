@@ -100,8 +100,11 @@ Window {
         }
         function onPickingFolderChanged() {
             if (controller.pickingFolder) {
+                // Hide the layer-shell overlay so the external file dialog can
+                // appear above it. Do NOT quit: the process must stay alive to
+                // read the dialog result and restore the picker afterwards.
                 root.everActive = false;
-                Qt.quit();
+                root.visible = false;
             } else if (!root.closing) {
                 root.visible = true;
                 root.requestActivate();
